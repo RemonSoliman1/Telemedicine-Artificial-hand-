@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Hand App Control</title>
+
+<style>
+body{
+  background:
+    linear-gradient(rgba(0,0,0,0.75), rgba(0,0,0,0.75)),
+    url("background.jpg") center/cover no-repeat fixed;
+  color:#0f0;
+  font-family:monospace;
+  text-align:center;
+}
+
+video, canvas{
+  width:100%;
+  max-width:1000px;
+}
+
+button, select{
+  padding:8px 14px;
+  margin:4px;
+  font-weight:bold;
+}
+
+#connectBtn{background:#444;color:white}
+#connectBtn.connected{background:green}
+
+#gesture{font-size:18px;font-weight:bold}
+#status{font-size:15px;margin-top:6px}
+
+.angle-green{color:#00ff00}
+.angle-blue{color:#00aaff}
+
+/* === GUI LAYOUT ONLY === */
+.row{
+  display:flex;
+  justify-content:center;
+  gap:40px;
+  margin:8px 0;
+  flex-wrap:wrap;
+}
+.box{
+  min-width:220px;
+}
+</style>
+</head>
+
+<body>
+
+<h2>Hand App Control</h2>
+
+<div class="row">
+  <select id="deviceList"></select>
+  <button id="connectBtn" onclick="connectBLE()">Connect</button>
+  <button onclick="disconnectBLE()">Disconnect</button>
+</div>
+
+<!-- Hands + Gesture side by side -->
+<div class="row">
+  <div class="box">
+    <h3 id="detect">Hands: Not Detected</h3>
+  </div>
+  <div class="box">
+    <h3 id="gesture">Gesture: —</h3>
+  </div>
+</div>
+
+<h4 id="status">Waiting…</h4>
+
+<!-- Angles side by side -->
+<div class="row">
+  <div class="box angle-green" id="humanAngles">Human: —</div>
+  <div class="box angle-blue" id="robotAngles">InMoov: —</div>
+</div>
+
+<div class="row">
+  <button onclick="train('CUSTOM_1')">Train Custom 1</button>
+  <button onclick="train('CUSTOM_2')">Train Custom 2</button>
+</div>
+
+<!-- Add download button here -->
+<div class="row">
+  <button onclick="downloadCSV()">Download Control Data</button>
+</div>
+
+<div style="position:relative;display:inline-block;">
+  <video id="video" autoplay playsinline style="transform:scaleX(-1)"></video>
+  <canvas id="canvas" style="position:absolute;top:0;left:0"></canvas>
+</div>
+
+<!-- ================= ORIGINAL SCRIPT (CORRECTED) ================= -->
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+<script>
+/* ================= CONFIG ================= */
+const ALPHA = 0.25;
+const HOLD_TIME = 800;
+const ACCEPT_ERR = 12;
+
+/* ================= STATE ================= */
+let bleDevice=null, bleChar=null;
+let smoothHuman=[0,0,0,0,0];
+let smoothRobot=[0,0,0,0,0];
+let initialized=false;
+let commandWrist=null;
+let lastCommand=null;
+let vw=0, vh=0; // Add canvas dimensions
+
+/* Training */
+let trained={}, customHold={};
+const CUSTOM_HOLD_TIME=500;
+/* ===== DATA LOGGING (CONTROL-1) ===== */
+let logData = [];
+let logStartTime = null;
+
+/* ================= BLE ================= */
+async function connectBLE(){
+  if(bleDevice?.gatt?.connected) return;
+
+  bleDevice = await navigator.bluetooth.requestDevice({
+    filters:[{name:"InMoov-Hand"}],
+    optionalServices:["12345678-1234-1234-1234-123456789012"]
+  });
+
+  const server = await bleDevice.gatt.connect();
+  const service = await server.getPrimaryService(
+    "12345678-1234-1234-1234-123456789012");
+  bleChar = await service.getCharacteristic(
+    "abcdef12-3456-7890-abcd-ef1234567890");
+
+  connectBtn.classList.add("connected");
+  connectBtn.innerText="Connected";
+  addDevice(bleDevice);
+}
+function disconnectBLE(){
+  bleDevice?.gatt?.disconnect();
+  connectBtn.classList.remove("connected");
+  connectBtn.innerText="Connect";
+}
+function send(v){
+  if(bleChar)
+    bleChar.writeValue(new TextEncoder().encode(v));
+}
+function addDevice(dev){
+  if(![...deviceList.options].some(o=>o.value===dev.id)){
+    const o=document.createElement("option");
+    o.value=dev.id;
+    o.text=dev.name || "InMoov-Hand";
+    deviceList.appendChild(o);
+  }
+}
+
+/* ================= UI ================= */
+function setGesture(name){
+  gesture.innerText="Gesture: "+name;
+}
+
+/* ================= TRAINING ================= */
+function train(name){
+  trained[name]=[...smoothHuman];
+  alert("Gesture trained: "+name);
+}
+function match(cur,tpl){
+  let e=0;
+  for(let i=0;i<5;i++) e+=Math.abs(cur[i]-tpl[i]);
+  return e<70;
+}
+
+/* ================= MEDIAPIPE ================= */
+const video=document.getElementById("video");
+const canvas=document.getElementById("canvas");
+const ctx=canvas.getContext("2d");
+
+const hands=new Hands({
+  locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+});
+
+hands.setOptions({
+  maxNumHands:2,
+  modelComplexity:1,
+  minDetectionConfidence:0.7,
+  minTrackingConfidence:0.7,
+  selfieMode:true
+});
+
+const BONES=[
+ [0,1],[1,2],[2,3],[3,4],
+ [0,5],[5,6],[6,7],[7,8],
+ [0,9],[9,10],[10,11],[11,12],
+ [0,13],[13,14],[14,15],[15,16],
+ [0,17],[17,18],[18,19],[19,20]
+];
+
+function drawHand(lm,color){
+  ctx.strokeStyle=color;
+  ctx.fillStyle=color;
+  BONES.forEach(([a,b])=>{
+    ctx.beginPath();
+    ctx.moveTo(lm[a].x*vw,lm[a].y*vh);
+    ctx.lineTo(lm[b].x*vw,lm[b].y*vh);
+    ctx.stroke();
+  });
+  lm.forEach(p=>{
+    ctx.beginPath();
+    ctx.arc(p.x*vw,p.y*vh,5,0,2*Math.PI);
+    ctx.fill();
+  });
+}
+
+function dist(a,b){return Math.hypot(a.x-b.x,a.y-b.y);}
+
+function ang(a,b,c){
+  let ab={x:a.x-b.x,y:a.y-b.y};
+  let cb={x:c.x-b.x,y:c.y-b.y};
+  return Math.acos(
+    (ab.x*cb.x+ab.y*cb.y) /
+    (Math.hypot(ab.x,ab.y)*Math.hypot(cb.x,cb.y))
+  )*180/Math.PI;
+}
+
+function getAngles(lm){
+  return [
+    ang(lm[1],lm[2],lm[4]),
+    ang(lm[5],lm[6],lm[8]),
+    ang(lm[9],lm[10],lm[12]),
+    ang(lm[13],lm[14],lm[16]),
+    ang(lm[17],lm[18],lm[20])
+  ].map(a=>Math.min(Math.max((180-a)*1.5,0),180));
+}
+
+function poseError(a,b){
+  let worst=0, wi=0, sum=0;
+  for(let i=0;i<5;i++){
+    const d=Math.abs(a[i]-b[i]);
+    sum+=d;
+    if(d>worst){worst=d; wi=i;}
+  }
+  return {mean:sum/5, finger:wi+1};
+}
+
+/* ================= DATA LOGGING ================= */
+function recordData(){
+  if (!logStartTime) logStartTime = performance.now();
+
+  // Log only index finger (Control-1 simplification)
+  logData.push({
+    time: (performance.now() - logStartTime) / 1000, // seconds
+    theta_ref: smoothHuman[1],   // index finger (reference)
+    theta_out: smoothRobot[1]    // index finger (output)
+  });
+}
+
+function downloadCSV(){
+  if(logData.length === 0){
+    alert("No data to download!");
+    return;
+  }
+  
+  let csv = "time,theta_ref,theta_out\n";
+
+  logData.forEach(d => {
+    csv += `${d.time.toFixed(3)},${d.theta_ref.toFixed(2)},${d.theta_out.toFixed(2)}\n`;
+  });
+
+  const blob = new Blob([csv], { type: "text/csv" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "control_data.csv";
+  a.click();
+}
+
+/* ================= RESULTS ================= */
+hands.onResults(res=>{
+  vw=video.videoWidth; vh=video.videoHeight;
+  if(!vw||!vh) return;
+  canvas.width=vw; canvas.height=vh;
+  ctx.clearRect(0,0,vw,vh);
+
+  const h=res.multiHandLandmarks;
+  if(!h||h.length===0){
+    detect.innerText="Hands: Not Detected";
+    commandWrist=null;
+    return;
+  }
+
+  detect.innerText="Hands: Detected";
+
+  let human=null, robot=null;
+  if(commandWrist===null){
+    commandWrist={x:h[0][0].x,y:h[0][0].y};
+    human=h[0];
+  }else{
+    let bi=0,bd=Infinity;
+    for(let i=0;i<h.length;i++){
+      const d=dist(h[i][0],commandWrist);
+      if(d<bd){bd=d;bi=i;}
+    }
+    human=h[bi];
+    robot=h.length===2?h[bi===0?1:0]:null;
+  }
+
+  if(human) drawHand(human,"#00ff00");
+  if(robot) drawHand(robot,"#00aaff");
+
+  if(human){
+    const raw=getAngles(human);
+    if(!initialized){smoothHuman=[...raw]; initialized=true;}
+    for(let i=0;i<5;i++)
+      smoothHuman[i]=ALPHA*raw[i]+(1-ALPHA)*smoothHuman[i];
+    humanAngles.innerText="Human: "+smoothHuman.map(v=>v.toFixed(0)).join(",");
+  }
+
+  if(robot){
+    const raw=getAngles(robot);
+    for(let i=0;i<5;i++)
+      smoothRobot[i]=ALPHA*raw[i]+(1-ALPHA)*smoothRobot[i];
+    robotAngles.innerText="InMoov: "+smoothRobot.map(v=>v.toFixed(0)).join(",");
+    
+    // Record data when robot hand is present
+    recordData();
+  }
+
+  const now=Date.now();
+
+  const isPeace =
+    smoothHuman[0]>60 &&
+    smoothHuman[1]<30 &&
+    smoothHuman[2]<30 &&
+    smoothHuman[3]>140 &&
+    smoothHuman[4]>140;
+
+  if(isPeace){
+    if(!customHold.CAL) customHold.CAL=now;
+    if(now-customHold.CAL>HOLD_TIME){
+      setGesture("CALIBRATION");
+      status.innerText="Calibration sequence running";
+      send("CMD:CAL_SEQ");
+      customHold.CAL=null;
+      return;
+    }
+  } else {
+    customHold.CAL=null;
+  }
+
+  for(const k in trained){
+    if(match(smoothHuman,trained[k])){
+      setGesture(k);
+      status.innerText="Executing "+k;
+      send("CMD:"+k);
+      return;
+    }
+  }
+
+  if(smoothHuman[0]>60&&smoothHuman[1]>140&&smoothHuman[2]>140&&smoothHuman[3]>140&&smoothHuman[4]>140){
+    setGesture("FIST");
+    status.innerText="Fist detected";
+    send("CMD:FIST");
+    return;
+  }
+
+  if(smoothHuman[0]<30&&smoothHuman[1]<30&&smoothHuman[2]<30&&smoothHuman[3]<30&&smoothHuman[4]<30){
+    setGesture("OPEN");
+    status.innerText="Hand open";
+    send("CMD:OPEN");
+    return;
+  }
+
+  setGesture("LIVE");
+  send(smoothHuman.map(v=>Math.round(v)).join(","));
+
+  if(robot && lastCommand){
+    const pe=poseError(lastCommand,smoothRobot);
+    status.innerText = pe.mean>ACCEPT_ERR
+      ? "Adjusting finger "+pe.finger
+      : "InMoov matched pose";
+  }
+
+  lastCommand=[...smoothHuman];
+});
+
+new Camera(video,{
+  onFrame:async()=>{
+    if(video.videoWidth)
+      await hands.send({image:video});
+  },
+  width:1280,
+  height:720
+}).start();
+</script>
+
+</body>
+</html>
